@@ -40,6 +40,7 @@ struct SettingsTab: View {
     @State private var lastLocationModeRaw: String = OpenClawLocationMode.off.rawValue
     @State private var gatewayToken: String = ""
     @State private var gatewayPassword: String = ""
+    @State private var showPairingResetAlert = false
 
     var body: some View {
         NavigationStack {
@@ -66,7 +67,38 @@ struct SettingsTab: View {
 
                 Section("Gateway") {
                     LabeledContent("Discovery", value: self.gatewayController.discoveryStatusText)
-                    LabeledContent("Status", value: self.appModel.gatewayStatusText)
+                    HStack {
+                        Text("Status")
+                        Spacer()
+                        Text(self.appModel.gatewayStatusText)
+                            .foregroundStyle(self.statusColor)
+                    }
+
+                    // Show connection error prominently if present
+                    if let error = self.appModel.connectionError {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.red)
+                                Text(error.title)
+                                    .font(.headline)
+                                    .foregroundStyle(.red)
+                            }
+                            Text(error.message)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+
+                            if let actionLabel = error.actionLabel {
+                                Button(actionLabel) {
+                                    self.handleConnectionErrorAction(error)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.blue)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+
                     if let serverName = self.appModel.gatewayServerName {
                         LabeledContent("Server", value: serverName)
                         if let addr = self.appModel.gatewayRemoteAddress {
@@ -164,6 +196,21 @@ struct SettingsTab: View {
                             .autocorrectionDisabled()
 
                         SecureField("Gateway Password", text: self.$gatewayPassword)
+
+                        Button(role: .destructive) {
+                            self.appModel.clearDeviceTokenForRepair()
+                            self.showPairingResetAlert = true
+                        } label: {
+                            Text("Reset Pairing")
+                        }
+                        .alert("Pairing Reset", isPresented: self.$showPairingResetAlert) {
+                            Button("OK", role: .cancel) {}
+                        } message: {
+                            Text("Token cleared. Tap Connect to re-pair with the gateway.")
+                        }
+                        Text("Clears stored token. You'll need to re-approve the device on the gateway.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                     }
                 }
 
@@ -245,18 +292,31 @@ struct SettingsTab: View {
             }
             .onChange(of: self.gatewayToken) { _, newValue in
                 let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                let instanceId = self.instanceId.trimmingCharacters(in: .whitespacesAndNewlines)
+                let instanceId = GatewaySettingsStore.stableInstanceID()
                 guard !instanceId.isEmpty else { return }
                 GatewaySettingsStore.saveGatewayToken(trimmed, instanceId: instanceId)
             }
             .onChange(of: self.gatewayPassword) { _, newValue in
                 let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                let instanceId = self.instanceId.trimmingCharacters(in: .whitespacesAndNewlines)
+                let instanceId = GatewaySettingsStore.stableInstanceID()
                 guard !instanceId.isEmpty else { return }
                 GatewaySettingsStore.saveGatewayPassword(trimmed, instanceId: instanceId)
             }
-            .onChange(of: self.appModel.gatewayServerName) { _, _ in
-                self.connectStatus.text = nil
+            .onChange(of: self.appModel.gatewayServerName) { _, newValue in
+                if newValue != nil {
+                    self.connectStatus.text = "✓ Connected"
+                }
+            }
+            .onChange(of: self.appModel.connectionToast) { _, newValue in
+                guard let newValue, !newValue.isEmpty else { return }
+                self.connectStatus.text = newValue
+            }
+            .onChange(of: self.appModel.gatewayStatusText) { _, newValue in
+                // Show status updates in settings
+                let lower = newValue.lowercased()
+                if lower.contains("error") || lower.contains("failed") || lower.contains("disconnect") {
+                    self.connectStatus.text = newValue
+                }
             }
             .onChange(of: self.locationEnabledModeRaw) { _, newValue in
                 let previous = self.lastLocationModeRaw
@@ -340,6 +400,18 @@ struct SettingsTab: View {
         OpenClawLocationMode(rawValue: self.locationEnabledModeRaw) ?? .off
     }
 
+    private var statusColor: Color {
+        let status = self.appModel.gatewayStatusText.lowercased()
+        if status.contains("connected") && !status.contains("disconnect") {
+            return .green
+        } else if status.contains("connecting") || status.contains("reconnecting") {
+            return .orange
+        } else if status.contains("error") || status.contains("failed") || status.contains("mismatch") {
+            return .red
+        }
+        return .secondary
+    }
+
     private func appVersion() -> String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
     }
@@ -367,14 +439,45 @@ struct SettingsTab: View {
 
     private func connect(_ gateway: GatewayDiscoveryModel.DiscoveredGateway) async {
         self.connectingGatewayID = gateway.id
+        let shortId = String(self.appModel.instanceId.uuidString.prefix(4))
+        let appModelNil = self.gatewayController.appModelIsNil
+        self.connectStatus.text = "id=\(shortId) ctrl.appModel=\(appModelNil ? "NIL!" : "ok")"
         self.manualGatewayEnabled = false
         self.preferredGatewayStableID = gateway.stableID
         GatewaySettingsStore.savePreferredGatewayStableID(gateway.stableID)
         self.lastDiscoveredGatewayStableID = gateway.stableID
         GatewaySettingsStore.saveLastDiscoveredGatewayStableID(gateway.stableID)
-        defer { self.connectingGatewayID = nil }
 
         await self.gatewayController.connect(gateway)
+
+        // Wait for connection to establish (up to 5 seconds)
+        for i in 0..<50 {
+            try? await Task.sleep(nanoseconds: 100_000_000) // 100ms
+
+            // Debug: show current state
+            let status = self.appModel.gatewayStatusText
+            let server = self.appModel.gatewayServerName
+
+            if i % 10 == 0 {
+                // Update status every second with debug info
+                let action = self.gatewayController.debugLastAction
+                self.connectStatus.text = "[\(i/10)s] \(action) | \(status)"
+            }
+
+            if server != nil {
+                self.connectStatus.text = "✓ Connected to \(gateway.name)"
+                break
+            }
+            if self.appModel.connectionError != nil {
+                self.connectStatus.text = "✗ \(self.appModel.connectionError?.title ?? "Failed")"
+                break
+            }
+            if status.lowercased().contains("error") || status.lowercased().contains("disconnect") {
+                self.connectStatus.text = status
+                break
+            }
+        }
+        self.connectingGatewayID = nil
     }
 
     private func connectManual() async {
@@ -389,13 +492,77 @@ struct SettingsTab: View {
         }
 
         self.connectingGatewayID = "manual"
+        let appModelNil = self.gatewayController.appModelIsNil
+        self.connectStatus.text = "Manual: appModel=\(appModelNil ? "NIL!" : "ok") → \(host):\(self.manualGatewayPort)"
         self.manualGatewayEnabled = true
-        defer { self.connectingGatewayID = nil }
 
         await self.gatewayController.connectManual(
             host: host,
             port: self.manualGatewayPort,
             useTLS: self.manualGatewayTLS)
+
+        // Wait for connection to establish (up to 5 seconds)
+        for i in 0..<50 {
+            try? await Task.sleep(nanoseconds: 100_000_000) // 100ms
+
+            // Show debug status every second
+            if i % 10 == 0 {
+                let action = self.gatewayController.debugLastAction
+                let status = self.appModel.gatewayStatusText
+                self.connectStatus.text = "[\(i/10)s] \(action)"
+            }
+
+            if self.appModel.gatewayServerName != nil {
+                self.connectStatus.text = "✓ Connected to \(host)"
+                break
+            }
+            if self.appModel.connectionError != nil {
+                self.connectStatus.text = "✗ \(self.appModel.connectionError?.title ?? "Failed")"
+                break
+            }
+            // Update status text from appModel
+            let status = self.appModel.gatewayStatusText.lowercased()
+            if status.contains("error") || status.contains("disconnect") {
+                self.connectStatus.text = self.appModel.gatewayStatusText
+                break
+            }
+        }
+
+        // If we exited the loop without connecting, show final debug state
+        if self.appModel.gatewayServerName == nil && self.appModel.connectionError == nil {
+            let action = self.gatewayController.debugLastAction
+            self.connectStatus.text = "Timeout. Last: \(action)"
+        }
+
+        self.connectingGatewayID = nil
+    }
+
+    private func handleConnectionErrorAction(_ error: NodeAppModel.ConnectionError) {
+        switch error {
+        case .tokenMismatch, .pairingRequired:
+            // Clear the device token and retry connection
+            self.appModel.clearDeviceTokenForRepair()
+            Task {
+                // Small delay to let UI update
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                if self.manualGatewayEnabled {
+                    await self.connectManual()
+                } else if let preferred = self.gatewayController.gateways.first(where: {
+                    $0.stableID == self.preferredGatewayStableID
+                }) {
+                    await self.connect(preferred)
+                } else if let first = self.gatewayController.gateways.first {
+                    await self.connect(first)
+                }
+            }
+        case .unauthorized:
+            // For auth errors, just scroll to advanced section (credentials)
+            // The user needs to manually fix their token/password
+            self.appModel.connectionError = nil
+        case .other:
+            // For generic errors, just clear and let user retry manually
+            self.appModel.connectionError = nil
+        }
     }
 
     private static func primaryIPv4Address() -> String? {

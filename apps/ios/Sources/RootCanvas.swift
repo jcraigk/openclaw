@@ -12,6 +12,10 @@ struct RootCanvas: View {
     @State private var presentedSheet: PresentedSheet?
     @State private var voiceWakeToastText: String?
     @State private var toastDismissTask: Task<Void, Never>?
+    @State private var showDevBuildBadge: Bool = true
+    @State private var devBuildBadgeDismissTask: Task<Void, Never>?
+    @State private var connectionToastText: String?
+    @State private var connectionToastDismissTask: Task<Void, Never>?
 
     private enum PresentedSheet: Identifiable {
         case settings
@@ -57,7 +61,66 @@ struct RootCanvas: View {
                     userAccent: self.appModel.seamColor)
             }
         }
-        .onAppear { self.updateIdleTimer() }
+        .overlay(alignment: .bottom) {
+            VStack(spacing: 8) {
+                // Connection status toast
+                if let toastText = self.connectionToastText {
+                    ConnectionToast(text: toastText)
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                        .onTapGesture {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                self.connectionToastText = nil
+                            }
+                        }
+                }
+
+                // Dev build badge
+                if self.showDevBuildBadge {
+                    DevBuildBadge()
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                        .onTapGesture {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                self.showDevBuildBadge = false
+                            }
+                        }
+                }
+            }
+            .padding(.bottom, 40)
+        }
+        .onChange(of: self.appModel.connectionToast) { _, newValue in
+            self.connectionToastDismissTask?.cancel()
+            guard let newValue, !newValue.isEmpty else {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    self.connectionToastText = nil
+                }
+                return
+            }
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                self.connectionToastText = newValue
+            }
+            // Auto-dismiss after 5 seconds (longer for errors)
+            let duration: UInt64 = newValue.hasPrefix("✗") ? 8_000_000_000 : 3_000_000_000
+            self.connectionToastDismissTask = Task {
+                try? await Task.sleep(nanoseconds: duration)
+                await MainActor.run {
+                    withAnimation(.easeOut(duration: 0.3)) {
+                        self.connectionToastText = nil
+                    }
+                }
+            }
+        }
+        .onAppear {
+            self.updateIdleTimer()
+            // Show dev build badge for 4 seconds on launch
+            self.devBuildBadgeDismissTask = Task {
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                await MainActor.run {
+                    withAnimation(.easeOut(duration: 0.5)) {
+                        self.showDevBuildBadge = false
+                    }
+                }
+            }
+        }
         .onChange(of: self.preventSleep) { _, _ in self.updateIdleTimer() }
         .onChange(of: self.scenePhase) { _, _ in self.updateIdleTimer() }
         .onAppear { self.updateCanvasDebugStatus() }
@@ -88,6 +151,10 @@ struct RootCanvas: View {
             UIApplication.shared.isIdleTimerDisabled = false
             self.toastDismissTask?.cancel()
             self.toastDismissTask = nil
+            self.devBuildBadgeDismissTask?.cancel()
+            self.devBuildBadgeDismissTask = nil
+            self.connectionToastDismissTask?.cancel()
+            self.connectionToastDismissTask = nil
         }
     }
 
@@ -337,5 +404,61 @@ private struct CameraFlashOverlay: View {
                     }
                 }
             }
+    }
+}
+
+/// Shows connection status feedback as a toast at the bottom of the screen.
+private struct ConnectionToast: View {
+    let text: String
+
+    var body: some View {
+        let isError = text.hasPrefix("✗")
+        let isSuccess = text.hasPrefix("✓")
+
+        Text(text)
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background {
+                Capsule()
+                    .fill(isError ? Color.red.opacity(0.9) : (isSuccess ? Color.green.opacity(0.85) : Color.blue.opacity(0.85)))
+                    .shadow(color: .black.opacity(0.3), radius: 8, y: 4)
+            }
+            .multilineTextAlignment(.center)
+    }
+}
+
+/// Shows a dev build badge with version info for quick visual verification during development.
+private struct DevBuildBadge: View {
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "hammer.fill")
+                .font(.system(size: 11, weight: .semibold))
+            Text("DEV \(Self.buildIdentifier)")
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background {
+            Capsule()
+                .fill(Color.orange.opacity(0.85))
+                .shadow(color: .black.opacity(0.3), radius: 8, y: 4)
+        }
+    }
+
+    /// Build identifier - just the build time for quick verification.
+    private static var buildIdentifier: String {
+        // Get the executable's modification date as a proxy for build time
+        if let execURL = Bundle.main.executableURL,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: execURL.path),
+           let modDate = attrs[.modificationDate] as? Date {
+            let formatter = DateFormatter()
+            formatter.dateFormat = "HH:mm:ss"
+            formatter.timeZone = TimeZone(identifier: "America/Los_Angeles")
+            return formatter.string(from: modDate)
+        }
+        return "?"
     }
 }

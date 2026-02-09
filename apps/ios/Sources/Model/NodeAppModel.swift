@@ -14,6 +14,52 @@ final class NodeAppModel {
         case error
     }
 
+    /// Represents a connection error that requires user action (not auto-retryable).
+    enum ConnectionError: Equatable {
+        case tokenMismatch
+        case unauthorized(String)
+        case pairingRequired
+        case other(String)
+
+        var title: String {
+            switch self {
+            case .tokenMismatch:
+                return "Token Mismatch"
+            case .unauthorized:
+                return "Unauthorized"
+            case .pairingRequired:
+                return "Pairing Required"
+            case .other:
+                return "Connection Failed"
+            }
+        }
+
+        var message: String {
+            switch self {
+            case .tokenMismatch:
+                return "The gateway token has changed. Please re-pair this device in Settings → Gateway → Advanced."
+            case let .unauthorized(reason):
+                return "Authentication failed: \(reason). Check your token or password."
+            case .pairingRequired:
+                return "This device needs to be paired with the gateway. Please initiate pairing from Settings."
+            case let .other(reason):
+                return reason
+            }
+        }
+
+        var actionLabel: String? {
+            switch self {
+            case .tokenMismatch, .pairingRequired:
+                return "Clear Token & Retry"
+            case .unauthorized:
+                return "Edit Credentials"
+            case .other:
+                return "Retry"
+            }
+        }
+    }
+
+    let instanceId = UUID()  // Debug: track which instance this is
     var isBackgrounded: Bool = false
     let screen = ScreenController()
     let camera = CameraController()
@@ -24,6 +70,10 @@ final class NodeAppModel {
     var connectedGatewayID: String?
     var seamColorHex: String?
     var mainSessionKey: String = "main"
+    /// Non-nil when a permanent connection error occurred that requires user action.
+    var connectionError: ConnectionError?
+    /// Transient status message for connection feedback toast. Cleared automatically.
+    var connectionToast: String?
 
     private let gateway = GatewayNodeSession()
     private var gatewayTask: Task<Void, Never>?
@@ -214,6 +264,7 @@ final class NodeAppModel {
         self.gatewayTask?.cancel()
         self.gatewayServerName = nil
         self.gatewayRemoteAddress = nil
+        self.connectionError = nil
         let id = gatewayStableID.trimmingCharacters(in: .whitespacesAndNewlines)
         self.connectedGatewayID = id.isEmpty ? url.absoluteString : id
         self.gatewayConnected = false
@@ -227,8 +278,10 @@ final class NodeAppModel {
                 await MainActor.run {
                     if attempt == 0 {
                         self.gatewayStatusText = "Connecting…"
+                        self.connectionToast = "Connecting to gateway…"
                     } else {
                         self.gatewayStatusText = "Reconnecting…"
+                        self.connectionToast = "Reconnecting (attempt \(attempt + 1))…"
                     }
                     self.gatewayServerName = nil
                     self.gatewayRemoteAddress = nil
@@ -243,10 +296,13 @@ final class NodeAppModel {
                         sessionBox: sessionBox,
                         onConnected: { [weak self] in
                             guard let self else { return }
+                            let shortId = String(self.instanceId.uuidString.prefix(4))
                             await MainActor.run {
-                                self.gatewayStatusText = "Connected"
+                                self.gatewayStatusText = "Connected (\(shortId))"
                                 self.gatewayServerName = url.host ?? "gateway"
                                 self.gatewayConnected = true
+                                self.connectionError = nil
+                                self.connectionToast = "✓ Connected to \(url.host ?? "gateway")"
                             }
                             if let addr = await self.gateway.currentRemoteAddress() {
                                 await MainActor.run {
@@ -284,12 +340,32 @@ final class NodeAppModel {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                 } catch {
                     if Task.isCancelled { break }
+
+                    // Check if this is a permanent auth error that shouldn't retry
+                    let errorDesc = error.localizedDescription.lowercased()
+                    let permanentError = Self.classifyConnectionError(errorDesc)
+
+                    if let permanentError {
+                        await MainActor.run {
+                            self.connectionError = permanentError
+                            self.gatewayStatusText = permanentError.title
+                            self.gatewayServerName = nil
+                            self.gatewayRemoteAddress = nil
+                            self.gatewayConnected = false
+                            self.connectionToast = "✗ \(permanentError.title): \(permanentError.message)"
+                            self.showLocalCanvasOnDisconnect()
+                        }
+                        // Stop retrying on permanent auth errors
+                        break
+                    }
+
                     attempt += 1
                     await MainActor.run {
                         self.gatewayStatusText = "Gateway error: \(error.localizedDescription)"
                         self.gatewayServerName = nil
                         self.gatewayRemoteAddress = nil
                         self.gatewayConnected = false
+                        self.connectionToast = "✗ \(error.localizedDescription)"
                         self.showLocalCanvasOnDisconnect()
                     }
                     let sleepSeconds = min(8.0, 0.5 * pow(1.7, Double(attempt)))
@@ -325,11 +401,22 @@ final class NodeAppModel {
         self.connectedGatewayID = nil
         self.gatewayConnected = false
         self.seamColorHex = nil
+        self.connectionError = nil
         if !SessionKey.isCanonicalMainSessionKey(self.mainSessionKey) {
             self.mainSessionKey = "main"
             self.talkMode.updateMainSessionKey(self.mainSessionKey)
         }
         self.showLocalCanvasOnDisconnect()
+    }
+
+    /// Clears the stored device token for re-pairing and resets connection error state.
+    func clearDeviceTokenForRepair() {
+        let identity = DeviceIdentityStore.loadOrCreate()
+        // Clear tokens for both operator and node roles
+        DeviceAuthStore.clearToken(deviceId: identity.deviceId, role: "operator")
+        DeviceAuthStore.clearToken(deviceId: identity.deviceId, role: "node")
+        self.connectionError = nil
+        self.gatewayStatusText = "Token cleared — ready to reconnect"
     }
 
     private func applyMainSessionKey(_ key: String?) {
@@ -862,6 +949,42 @@ final class NodeAppModel {
 }
 
 private extension NodeAppModel {
+    /// Classifies an error message to determine if it's a permanent auth failure.
+    /// Returns nil for transient errors that should be retried.
+    static func classifyConnectionError(_ errorDesc: String) -> ConnectionError? {
+        // Token mismatch - device token doesn't match gateway's expected token
+        if errorDesc.contains("token_mismatch") || errorDesc.contains("token mismatch") {
+            return .tokenMismatch
+        }
+
+        // General unauthorized errors
+        if errorDesc.contains("unauthorized") {
+            if errorDesc.contains("pairing") || errorDesc.contains("not paired") {
+                return .pairingRequired
+            }
+            // Extract the specific reason if available
+            let reason = errorDesc
+                .replacingOccurrences(of: "unauthorized:", with: "")
+                .trimmingCharacters(in: .whitespaces)
+            return .unauthorized(reason.isEmpty ? "Invalid credentials" : reason)
+        }
+
+        // Invalid auth / bad password
+        if errorDesc.contains("invalid_auth") || errorDesc.contains("invalid auth") ||
+           errorDesc.contains("bad password") || errorDesc.contains("authentication failed") {
+            return .unauthorized("Invalid token or password")
+        }
+
+        // Scope denied - missing required permissions
+        if errorDesc.contains("scope_denied") || errorDesc.contains("scope denied") ||
+           errorDesc.contains("missing scope") {
+            return .unauthorized("Missing required permissions (scopes)")
+        }
+
+        // Not a permanent error - allow retry
+        return nil
+    }
+
     func locationMode() -> OpenClawLocationMode {
         let raw = UserDefaults.standard.string(forKey: "location.enabledMode") ?? "off"
         return OpenClawLocationMode(rawValue: raw) ?? .off

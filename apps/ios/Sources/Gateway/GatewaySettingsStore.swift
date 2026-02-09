@@ -34,6 +34,12 @@ enum GatewaySettingsStore {
         return nil
     }
 
+    /// Returns the stable instance ID, creating and persisting one if needed.
+    static func stableInstanceID() -> String {
+        self.ensureStableInstanceID()
+        return self.loadStableInstanceID() ?? ""
+    }
+
     static func saveStableInstanceID(_ instanceId: String) {
         _ = KeychainStore.saveString(instanceId, service: self.nodeService, account: self.instanceIdAccount)
     }

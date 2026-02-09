@@ -145,7 +145,22 @@ public actor GatewayChannelActor {
         connectOptions: GatewayConnectOptions? = nil,
         disconnectHandler: (@Sendable (String) async -> Void)? = nil)
     {
-        self.url = url
+        // Add token to URL query params for WebSocket upgrade auth
+        var effectiveURL = url
+        print("🔑 GatewayChannel init: token=\(token != nil ? "present(\(token!.prefix(8))...)" : "nil")")
+        if let token, !token.isEmpty {
+            var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            var queryItems = components?.queryItems ?? []
+            queryItems.append(URLQueryItem(name: "token", value: token))
+            components?.queryItems = queryItems
+            if let urlWithToken = components?.url {
+                effectiveURL = urlWithToken
+                print("🔑 URL with token: \(effectiveURL.absoluteString.prefix(80))...")
+            }
+        } else {
+            print("🔑 No token - URL unchanged: \(url.absoluteString)")
+        }
+        self.url = effectiveURL
         self.token = token
         self.password = password
         self.session = session?.session ?? URLSession(configuration: .default)
@@ -222,8 +237,11 @@ public actor GatewayChannelActor {
         defer { self.isConnecting = false }
 
         self.task?.cancel(with: .goingAway, reason: nil)
+        print("🌐 Creating WebSocket to: \(self.url.absoluteString)")
         self.task = self.session.makeWebSocketTask(url: self.url)
+        print("🌐 WebSocket task created, calling resume()")
         self.task?.resume()
+        print("🌐 WebSocket resume() called")
         do {
             try await AsyncTimeout.withTimeout(
                 seconds: self.connectTimeoutSeconds,

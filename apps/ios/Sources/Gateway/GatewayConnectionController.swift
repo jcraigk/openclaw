@@ -48,39 +48,124 @@ final class GatewayConnectionController {
     }
 
     func connect(_ gateway: GatewayDiscoveryModel.DiscoveredGateway) async {
-        let instanceId = UserDefaults.standard.string(forKey: "node.instanceId")?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.debugLastAction = """
+            connect() FULL DUMP:
+            gateway.name=\(gateway.name)
+            gateway.lanHost=\(gateway.lanHost ?? "nil")
+            gateway.tailnetDns=\(gateway.tailnetDns ?? "nil")
+            gateway.gatewayPort=\(gateway.gatewayPort.map(String.init) ?? "nil")
+            gateway.stableID=\(gateway.stableID)
+            gateway.debugID=\(gateway.debugID)
+            gateway.endpoint=\(gateway.endpoint)
+            gateway.tlsEnabled=\(gateway.tlsEnabled)
+            """
+
+        // If TXT data is missing, resolve the service to get it (iOS NWBrowser bug workaround)
+        var effectiveGateway = gateway
+        if gateway.lanHost == nil && gateway.tailnetDns == nil {
+            self.debugLastAction += "\n--- TXT missing, resolving service ---"
+            let resolver = BonjourServiceResolver()
+            if let resolved = await resolver.resolve(endpoint: gateway.endpoint) {
+                self.debugLastAction += "\nResolved: hostname=\(resolved.hostname ?? "nil") port=\(resolved.port)"
+                self.debugLastAction += "\nResolved TXT: \(resolved.txt)"
+
+                // Update gateway with resolved values
+                if let lanHost = resolved.txt["lanHost"]?.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines),
+                   !lanHost.isEmpty {
+                    effectiveGateway = GatewayDiscoveryModel.DiscoveredGateway(
+                        name: gateway.name,
+                        endpoint: gateway.endpoint,
+                        stableID: gateway.stableID,
+                        debugID: gateway.debugID,
+                        lanHost: lanHost,
+                        tailnetDns: resolved.txt["tailnetDns"],
+                        gatewayPort: resolved.txt["gatewayPort"].flatMap { Int($0) } ?? gateway.gatewayPort,
+                        canvasPort: resolved.txt["canvasPort"].flatMap { Int($0) } ?? gateway.canvasPort,
+                        tlsEnabled: gateway.tlsEnabled,
+                        tlsFingerprintSha256: gateway.tlsFingerprintSha256,
+                        cliPath: gateway.cliPath)
+                    self.debugLastAction += "\nUpdated lanHost from TXT: \(lanHost)"
+                } else if let hostname = resolved.hostname?.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines),
+                          !hostname.isEmpty {
+                    // Fallback: use resolved hostname directly
+                    effectiveGateway = GatewayDiscoveryModel.DiscoveredGateway(
+                        name: gateway.name,
+                        endpoint: gateway.endpoint,
+                        stableID: gateway.stableID,
+                        debugID: gateway.debugID,
+                        lanHost: hostname,
+                        tailnetDns: gateway.tailnetDns,
+                        gatewayPort: resolved.port > 0 ? resolved.port : gateway.gatewayPort,
+                        canvasPort: gateway.canvasPort,
+                        tlsEnabled: gateway.tlsEnabled,
+                        tlsFingerprintSha256: gateway.tlsFingerprintSha256,
+                        cliPath: gateway.cliPath)
+                    self.debugLastAction += "\nUsing resolved hostname: \(hostname)"
+                }
+            } else {
+                self.debugLastAction += "\nService resolution FAILED"
+            }
+        }
+
+        let instanceId = GatewaySettingsStore.stableInstanceID()
         let token = GatewaySettingsStore.loadGatewayToken(instanceId: instanceId)
         let password = GatewaySettingsStore.loadGatewayPassword(instanceId: instanceId)
-        guard let host = self.resolveGatewayHost(gateway) else { return }
-        let port = gateway.gatewayPort ?? 18789
-        let tlsParams = self.resolveDiscoveredTLSParams(gateway: gateway)
+        self.debugLastAction += "\ninstanceId=\(instanceId.isEmpty ? "(empty)" : String(instanceId.prefix(8)))"
+        self.debugLastAction += "\nhasToken=\(token != nil)"
+        self.debugLastAction += "\nhasPassword=\(password != nil)"
+
+        guard let host = self.resolveGatewayHost(effectiveGateway) else {
+            let lanHost = effectiveGateway.lanHost ?? "nil"
+            let tailnet = effectiveGateway.tailnetDns ?? "nil"
+            let name = effectiveGateway.name
+            self.debugLastAction += "\nFAIL resolveGatewayHost: lanHost=\(lanHost) tailnet=\(tailnet) name=\(name)"
+            return
+        }
+        self.debugLastAction += "\nresolvedHost=\(host)"
+
+        let port = effectiveGateway.gatewayPort ?? 18789
+        self.debugLastAction += "\nport=\(port)"
+
+        let tlsParams = self.resolveDiscoveredTLSParams(gateway: effectiveGateway)
+        let useTLS = tlsParams?.required == true
+        self.debugLastAction += "\nuseTLS=\(useTLS)"
+
         guard let url = self.buildGatewayURL(
             host: host,
             port: port,
-            useTLS: tlsParams?.required == true)
-        else { return }
+            useTLS: useTLS)
+        else {
+            self.debugLastAction += "\nFAIL buildGatewayURL: host=\(host) port=\(port) tls=\(useTLS)"
+            return
+        }
+        self.debugLastAction += "\nurl=\(url.absoluteString)"
         self.didAutoConnect = true
         self.startAutoConnect(
             url: url,
-            gatewayStableID: gateway.stableID,
+            gatewayStableID: effectiveGateway.stableID,
             tls: tlsParams,
             token: token,
             password: password)
     }
 
     func connectManual(host: String, port: Int, useTLS: Bool) async {
-        let instanceId = UserDefaults.standard.string(forKey: "node.instanceId")?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.debugLastAction = "connectManual start"
+        let instanceId = GatewaySettingsStore.stableInstanceID()
         let token = GatewaySettingsStore.loadGatewayToken(instanceId: instanceId)
         let password = GatewaySettingsStore.loadGatewayPassword(instanceId: instanceId)
+        self.debugLastAction = "id=\(instanceId.isEmpty ? "EMPTY" : String(instanceId.prefix(8))) tok=\(token != nil)"
+
         let stableID = self.manualStableID(host: host, port: port)
         let tlsParams = self.resolveManualTLSParams(stableID: stableID, tlsEnabled: useTLS)
         guard let url = self.buildGatewayURL(
             host: host,
             port: port,
             useTLS: tlsParams?.required == true)
-        else { return }
+        else {
+            self.debugLastAction = "FAIL: buildGatewayURL nil"
+            return
+        }
+        self.debugLastAction = "url=\(url.absoluteString) tok=\(token != nil)"
         self.didAutoConnect = true
         self.startAutoConnect(
             url: url,
@@ -121,8 +206,7 @@ final class GatewayConnectionController {
         let defaults = UserDefaults.standard
         let manualEnabled = defaults.bool(forKey: "gateway.manual.enabled")
 
-        let instanceId = defaults.string(forKey: "node.instanceId")?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let instanceId = GatewaySettingsStore.stableInstanceID()
         guard !instanceId.isEmpty else { return }
 
         let token = GatewaySettingsStore.loadGatewayToken(instanceId: instanceId)
@@ -197,6 +281,18 @@ final class GatewayConnectionController {
         GatewaySettingsStore.saveLastDiscoveredGatewayStableID(first.stableID)
     }
 
+    /// Debug: track if appModel is alive
+    var appModelIsNil: Bool { self.appModel == nil }
+
+    /// Debug: get appModel instance ID for comparison
+    var appModelInstanceId: String {
+        guard let appModel else { return "nil" }
+        return String(appModel.instanceId.uuidString.prefix(4))
+    }
+
+    /// Debug: set to track if startAutoConnect was called
+    var debugLastAction: String = "none"
+
     private func startAutoConnect(
         url: URL,
         gatewayStableID: String,
@@ -204,14 +300,27 @@ final class GatewayConnectionController {
         token: String?,
         password: String?)
     {
-        guard let appModel else { return }
+        self.debugLastAction = "startAutoConnect called"
+        guard let appModel else {
+            self.debugLastAction = "appModel is nil!"
+            print("⚠️ GatewayConnectionController.appModel is nil!")
+            return
+        }
+        self.debugLastAction = "appModel ok, creating task"
         let connectOptions = self.makeConnectOptions()
 
-        Task { [weak self] in
-            guard let self else { return }
-            await MainActor.run {
-                appModel.gatewayStatusText = "Connecting…"
+        Task { [weak self, appModel] in
+            guard let self else {
+                print("⚠️ self is nil in Task")
+                return
             }
+            print("✓ Task running, setting status to Connecting…")
+            await MainActor.run {
+                print("✓ MainActor.run executing")
+                appModel.gatewayStatusText = "Connecting…"
+                print("✓ Status set to: \(appModel.gatewayStatusText)")
+            }
+            print("✓ Calling connectToGateway")
             appModel.connectToGateway(
                 url: url,
                 gatewayStableID: gatewayStableID,
@@ -251,12 +360,43 @@ final class GatewayConnectionController {
     }
 
     private func resolveGatewayHost(_ gateway: GatewayDiscoveryModel.DiscoveredGateway) -> String? {
+        self.debugLastAction += "\n--- resolveGatewayHost ---"
+        self.debugLastAction += "\ngateway.lanHost raw: \(gateway.lanHost ?? "nil")"
+        
         if let lanHost = gateway.lanHost?.trimmingCharacters(in: .whitespacesAndNewlines), !lanHost.isEmpty {
+            self.debugLastAction += "\nUSING lanHost: \(lanHost)"
             return lanHost
         }
+        self.debugLastAction += "\nlanHost empty/nil, trying tailnet"
+        
         if let tailnet = gateway.tailnetDns?.trimmingCharacters(in: .whitespacesAndNewlines), !tailnet.isEmpty {
+            self.debugLastAction += "\nUSING tailnet: \(tailnet)"
             return tailnet
         }
+        self.debugLastAction += "\ntailnet empty/nil, trying endpoint.hostPort"
+        
+        // Fallback: try to extract host from NWEndpoint
+        if case let .hostPort(host, _) = gateway.endpoint {
+            let hostStr = "\(host)"
+            self.debugLastAction += "\nendpoint is .hostPort, host=\(hostStr)"
+            if !hostStr.isEmpty && hostStr != "nil" {
+                self.debugLastAction += "\nUSING hostPort: \(hostStr)"
+                return hostStr
+            }
+        }
+        self.debugLastAction += "\nnot .hostPort, trying .service fallback"
+        
+        // Last resort: use the service name directly (mDNS will resolve it)
+        if case let .service(name, type, domain, _) = gateway.endpoint {
+            let serviceName = "\(name).\(type)\(domain)"
+            self.debugLastAction += "\nendpoint is .service: name=\(name) type=\(type) domain=\(domain)"
+            self.debugLastAction += "\nserviceName=\(serviceName)"
+            if !serviceName.isEmpty {
+                self.debugLastAction += "\nUSING service fallback (BAD): \(serviceName)"
+                return serviceName
+            }
+        }
+        self.debugLastAction += "\nFAILED to resolve any host"
         return nil
     }
 
@@ -278,8 +418,8 @@ final class GatewayConnectionController {
         let displayName = self.resolvedDisplayName(defaults: defaults)
 
         return GatewayConnectOptions(
-            role: "node",
-            scopes: [],
+            role: "operator",
+            scopes: ["operator.admin"],
             caps: self.currentCaps(),
             commands: self.currentCommands(),
             permissions: [:],
@@ -432,3 +572,83 @@ extension GatewayConnectionController {
     }
 }
 #endif
+
+// MARK: - Bonjour Service Resolver
+
+/// Resolves Bonjour service endpoints to get TXT records and resolved hostnames.
+/// iOS NWBrowser doesn't provide TXT records in metadata, so we need explicit resolution.
+@MainActor
+final class BonjourServiceResolver: NSObject, NetServiceDelegate {
+    private var service: NetService?
+    private var continuation: CheckedContinuation<ResolvedService?, Never>?
+
+    struct ResolvedService: Sendable {
+        var hostname: String?
+        var port: Int
+        var txt: [String: String]
+    }
+
+    /// Resolve a Bonjour service endpoint to get TXT records and hostname.
+    func resolve(endpoint: NWEndpoint, timeout: TimeInterval = 5.0) async -> ResolvedService? {
+        guard case let .service(name, type, domain, _) = endpoint else {
+            return nil
+        }
+
+        // NetService expects type without trailing dot, domain with or without
+        let cleanType = type.hasSuffix(".") ? String(type.dropLast()) : type
+        let cleanDomain = domain.hasSuffix(".") ? String(domain.dropLast()) : domain
+
+        let netService = NetService(domain: cleanDomain, type: cleanType, name: name)
+        netService.delegate = self
+        self.service = netService
+
+        return await withCheckedContinuation { continuation in
+            self.continuation = continuation
+            netService.resolve(withTimeout: timeout)
+        }
+    }
+
+    private func completeResolution(_ result: ResolvedService?) {
+        self.service?.stop()
+        self.service = nil
+
+        if let continuation = self.continuation {
+            self.continuation = nil
+            continuation.resume(returning: result)
+        }
+    }
+
+    // MARK: - NetServiceDelegate
+
+    nonisolated func netServiceDidResolveAddress(_ sender: NetService) {
+        let hostname = sender.hostName
+        let port = sender.port
+
+        var txt: [String: String] = [:]
+        if let txtData = sender.txtRecordData() {
+            let dict = NetService.dictionary(fromTXTRecord: txtData)
+            for (key, data) in dict {
+                if let value = String(data: data, encoding: .utf8) {
+                    txt[key] = value
+                }
+            }
+        }
+
+        let result = ResolvedService(hostname: hostname, port: port, txt: txt)
+        Task { @MainActor in
+            self.completeResolution(result)
+        }
+    }
+
+    nonisolated func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
+        Task { @MainActor in
+            self.completeResolution(nil)
+        }
+    }
+
+    nonisolated func netServiceDidStop(_ sender: NetService) {
+        Task { @MainActor in
+            self.completeResolution(nil)
+        }
+    }
+}
